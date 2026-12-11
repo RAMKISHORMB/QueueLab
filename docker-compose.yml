@@ -31,10 +31,13 @@ services:
       retries: 10
 
   api:
+    image: queuelab-backend:latest
     build:
       context: .
       dockerfile: backend/Dockerfile
     container_name: queuelab-api
+    security_opt:
+      - no-new-privileges:true
     environment:
       QUEUELAB_ENV: production
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-queuelab}:${POSTGRES_PASSWORD:-queuelab_dev_pass}@postgres:5432/${POSTGRES_DB:-queuelab}
@@ -55,15 +58,20 @@ services:
       retries: 6
 
   worker:
+    image: queuelab-backend:latest
     build:
       context: .
       dockerfile: backend/Dockerfile
     container_name: queuelab-worker
+    security_opt:
+      - no-new-privileges:true
     environment:
       QUEUELAB_ENV: production
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-queuelab}:${POSTGRES_PASSWORD:-queuelab_dev_pass}@postgres:5432/${POSTGRES_DB:-queuelab}
       REDIS_URL: redis://redis:6379/0
       WORKER_CONCURRENCY_ID: worker-docker-01
+      PROCESSING_STALE_TIMEOUT_SEC: ${PROCESSING_STALE_TIMEOUT_SEC:-30}
+      RECOVERY_INTERVAL_SEC: ${RECOVERY_INTERVAL_SEC:-15}
     depends_on:
       postgres:
         condition: service_healthy
@@ -84,6 +92,8 @@ services:
       context: .
       dockerfile: frontend/Dockerfile
     container_name: queuelab-frontend
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "3100:80"
     depends_on:

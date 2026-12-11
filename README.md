@@ -4,23 +4,35 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-REST_API-009688?logo=fastapi&logoColor=white)
 ![Redis](https://img.shields.io/badge/Redis-7_Reliable_Queue-DC382D?logo=redis&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-2.0-D71F00)
+![Alembic](https://img.shields.io/badge/Alembic-Migrations-6BA81E)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 ![React](https://img.shields.io/badge/React-18_TypeScript-61DAFB?logo=react&logoColor=black)
 ![License](https://img.shields.io/badge/License-MIT-10b981)
 
-> **Scope Note:** QueueLab is an independently developed distributed asynchronous job-processing prototype built to demonstrate reliable queue mechanics, idempotent API design, database state persistence, retry scheduling, graceful worker shutdown, and containerized orchestration.
+---
+
+## 1. Project Overview
+
+**QueueLab** is an independently developed distributed asynchronous job-processing prototype built with **FastAPI**, **Redis**, **PostgreSQL**, **SQLAlchemy + Alembic**, an independent Python worker service, **Docker Compose**, and a **React + TypeScript** monitoring dashboard.
+
+It demonstrates core backend reliability patterns: producer/consumer decoupling, idempotent job submission, exponential backoff retries, Dead-Letter Queue (DLQ) isolation, orphaned in-flight crash recovery, structured JSON logging, and graceful worker shutdown.
+
+> **Honest Scope Note:** QueueLab is a single-host distributed systems prototype built for engineering evaluation and portfolio demonstration—it does not claim production-scale multi-region throughput or strict exactly-once execution.
 
 ---
 
-## Dashboard Preview
+## 2. Key Engineering Highlights
 
-![QueueLab Live Dashboard](docs/screenshots/queuelab-dashboard.png)
-
-*(Captured directly from the running Docker Compose stack serving PostgreSQL 16, Redis 7, FastAPI, an independent Python worker, and Nginx + React.)*
+- **Atomic Queue Claiming (`BRPOPLPUSH`):** Workers claim jobs atomically from `queuelab:jobs:pending` into `queuelab:jobs:processing` rather than destructive `RPOP`.
+- **Delayed Exponential Retries (`ZSET`):** Failed attempts with remaining budget schedule non-blocking delayed retries in `queuelab:jobs:retry` (`retry_delay_seconds * 2^(attempt - 1)`).
+- **Orphaned In-Flight Crash Recovery:** Startup and periodic sweeper (`OrphanRecoveryService`) detects stale `PROCESSING` jobs left by crashed workers using Redis locks (`NX EX`) + optimistic atomic SQL `UPDATE ... WHERE status='PROCESSING'` transitions.
+- **Idempotency & Payload Conflict Detection:** Unique DB `idempotency_key` combined with canonical SHA-256 `payload_hash` returns `200 OK (deduplicated: true)` on exact replay and `409 Conflict` on mismatched payload reuse.
+- **Container & API Security:** Non-root backend Docker user (`uid 10001`), `no-new-privileges:true`, `64 KB` payload bounds, task allowlist validation, and sanitized HTTP 503 responses.
 
 ---
 
-## Architecture Diagram
+## 3. Architecture Diagram
 
 ```mermaid
 flowchart LR
@@ -30,43 +42,26 @@ flowchart LR
 
     Worker["Independent Worker Service"] -->|BRPOPLPUSH pending -> processing| Redis
     Worker -->|Promote due retries (ZSET)| Redis
-    Worker -->|Update Status & Attempt Logs| PG
+    Worker -->|Recover stale orphans (Lock + Heartbeat)| Redis
+    Worker -->|Atomic State & Attempt Logs| PG
     Worker -->|LREM processing / LPUSH dlq| Redis
 ```
 
 ---
 
-## Technology Stack
+## 4. Service Architecture & Responsibilities
 
-| Component | Technology | Purpose |
+| Service | Code Location | Responsibility |
 | --- | --- | --- |
-| **API Service** | Python 3.12, FastAPI, Pydantic v2 | Request validation, idempotent submission, status/stats endpoints, health/readiness |
-| **Message Queue** | Redis 7 (`BRPOPLPUSH`, `ZSET`, `DLQ`) | Reliable in-flight tracking, delayed exponential retry scheduling, dead-letter queue |
-| **Worker Service** | Standalone Python worker (`app.worker.runner`) | Independent job consumption, execution logging, `SIGINT`/`SIGTERM` graceful shutdown |
-| **Database & Migrations** | PostgreSQL 16, SQLAlchemy 2.x, Alembic | Durable job lifecycle persistence, unique idempotency constraint, audit logs |
-| **Frontend Console** | React 18, TypeScript, Vite, Tailwind CSS, Lucide | Live job counters, submission form, status filters, execution log inspection, retry button |
-| **Containerization & CI** | Docker, Docker Compose, Nginx, Pytest, Ruff, ESLint, Vitest, GitHub Actions | Multi-service orchestration with health checks and automated CI verification |
-
-### Queue & Worker Design Choice (Custom Redis Reliable Queue vs. Celery)
-
-Rather than wrapping behavior inside Celery's opaque broker/backend abstractions, QueueLab implements an explicit **Redis reliable-queue + PostgreSQL state-machine worker**:
-- **Atomic In-Flight Protection:** `BRPOPLPUSH` moves a job ID atomically from `queuelab:jobs:pending` to `queuelab:jobs:processing` so an unexpected crash never silently drops an unacknowledged job.
-- **Delayed Exponential Retries:** Failed attempts with remaining budget are scheduled in a Redis sorted set (`queuelab:jobs:retry`) scored by Unix epoch timestamp and promoted cleanly when due.
-- **Dead-Letter Isolation:** Jobs exceeding `max_retries` are marked `FAILED` in PostgreSQL and pushed to `queuelab:jobs:dlq` for operator inspection or manual retry (`POST /api/v1/jobs/{id}/retry`).
+| **API (`api`)** | `backend/app/api/`, `services/job_service.py` | Input validation, idempotency enforcement, PostgreSQL persistence, Redis enqueueing, `/health` & `/ready` probes |
+| **Worker (`worker`)** | `backend/app/worker/runner.py`, `recovery.py` | Consumes jobs via `BRPOPLPUSH`, executes handlers, logs attempts, schedules retries, runs orphan recovery, handles `SIGINT`/`SIGTERM` |
+| **Broker (`redis`)** | `backend/app/queue/redis_queue.py` | Pending list, in-flight processing list + metadata hash, retry `ZSET`, recovery lock, and DLQ list |
+| **Database (`postgres`)** | `backend/app/db/`, `backend/alembic/` | Authoritative job state, `idempotency_key` uniqueness, and per-attempt `job_execution_logs` |
+| **Console (`frontend`)** | `frontend/src/`, `frontend/nginx.conf` | React + TypeScript live monitoring dashboard proxying `/api/`, `/health`, `/ready` via Nginx |
 
 ---
 
-## Service Responsibilities
-
-1. **`api` (`backend/app/api/routes.py`, `main.py`):** Validates input payloads, enforces `Idempotency-Key` uniqueness and payload-hash consistency, persists initial `PENDING` metadata to PostgreSQL, enqueues job IDs to Redis, and exposes `/health`, `/ready`, `/api/v1/jobs`, and `/api/v1/jobs/stats`.
-2. **`worker` (`backend/app/worker/runner.py`):** Polls Redis for due retries and pending jobs, transitions jobs through `PROCESSING` -> `COMPLETED` / retry `PENDING` / terminal `FAILED`, appends per-attempt `JobExecutionLog` rows, and listens for `SIGINT`/`SIGTERM` to finish any active job cleanly without claiming new work.
-3. **`postgres`:** Source of truth for job status, `idempotency_key` uniqueness, payloads, results, errors, and attempt audit trails (`alembic upgrade head`).
-4. **`redis`:** Fast in-memory broker managing `pending`, `processing`, `retry` (`ZSET`), and `dlq` structures with AOF persistence enabled.
-5. **`frontend` (`frontend/src/`):** Serves the compiled React SPA via Nginx and reverse-proxies `/api/`, `/health`, and `/ready` to the `api` container.
-
----
-
-## Job Lifecycle
+## 5. Job Lifecycle Diagram
 
 ```mermaid
 stateDiagram-v2
@@ -74,67 +69,129 @@ stateDiagram-v2
     PENDING --> PROCESSING : Worker claims via BRPOPLPUSH
     PROCESSING --> COMPLETED : Handler succeeds (LREM processing)
     PROCESSING --> PENDING : Handler fails & attempt <= max_retries (ZADD retry ZSET)
-    PROCESSING --> FAILED : Attempt > max_retries (LPUSH dlq)
+    PROCESSING --> PENDING : Worker crash stale timeout (ORPHAN_RECOVERED)
+    PROCESSING --> FAILED : Retry budget exhausted (LPUSH dlq)
     FAILED --> PENDING : POST /api/v1/jobs/{id}/retry (manual operator retry)
 ```
 
 ---
 
-## Retry & Idempotency Design
+## 6. Redis Queue Design
 
-### Idempotency Protection
-- Callers may pass `Idempotency-Key` as an HTTP header or in the JSON request body.
-- QueueLab computes a canonical SHA-256 `payload_hash` over `(task_type, payload)` and stores `idempotency_key` with a **database `UNIQUE` index**.
-- **Exact duplicate (`same key + same payload_hash`):** Returns `HTTP 200 OK` with `deduplicated: true` and the existing job record—never enqueueing duplicate work in Redis.
-- **Conflicting reuse (`same key + different payload_hash`):** Returns `HTTP 409 Conflict` to protect against accidental key reuse.
+QueueLab deliberately implements an explicit Redis data-structure pipeline instead of hiding queue state inside Celery:
 
-### Retry & Backoff Policy
-- Each job configures `max_retries` (`0..10`, default `3`) and `retry_delay_seconds` (`1..300`, default `2`).
-- On failure with `attempt_count <= max_retries`, delay follows exponential backoff: `retry_delay_seconds * 2^(attempt_count - 1)`.
-- Every attempt creates an immutable `job_execution_logs` record (`attempt_number`, `worker_id`, `outcome`, `duration_ms`, `error_message`).
+| Redis Key | Data Structure | Purpose |
+| --- | --- | --- |
+| `queuelab:jobs:pending` | List | FIFO waiting queue (`LPUSH` producer, `BRPOPLPUSH` consumer) |
+| `queuelab:jobs:processing` | List | In-flight jobs currently claimed by workers |
+| `queuelab:jobs:processing_meta` | Hash | Maps `job_id -> "<worker_id>|<epoch_ts>"` for stale detection |
+| `queuelab:jobs:retry` | Sorted Set (`ZSET`) | Delayed retries scored by Unix epoch `next_retry_at` |
+| `queuelab:jobs:dlq` | List | Dead-letter queue for jobs exceeding `max_retries` |
+| `queuelab:jobs:processing:recovery_lock` | String (`NX EX 10`) | Coordinates orphan sweeps across concurrent workers |
 
 ---
 
-## API Documentation
+## 7. Retry & Dead-Letter Strategy
+
+- Each job configures `max_retries` (`0..10`, default `3`) and `retry_delay_seconds` (`1..300`, default `2`).
+- On handler exception with `attempt_count <= max_retries`, backoff delay is computed as `retry_delay_seconds * 2^(attempt_count - 1)`.
+- When `attempt_count > max_retries`, the job transitions to terminal `FAILED`, moves from `processing` to `queuelab:jobs:dlq`, and records `outcome="FAILED"` in `job_execution_logs`. Operators can re-queue terminal jobs via `POST /api/v1/jobs/{id}/retry`.
+
+---
+
+## 8. Idempotency Design
+
+- Callers may provide `Idempotency-Key` via HTTP header or JSON body.
+- QueueLab hashes `(task_type, payload)` canonically with SHA-256 (`payload_hash`) and enforces a `UNIQUE` database index on `idempotency_key`.
+- **Exact replay (`same key + same payload_hash`):** Returns `HTTP 200 OK` with `deduplicated: true` and the existing record without enqueueing duplicate Redis work.
+- **Conflicting reuse (`same key + different payload_hash`):** Returns `HTTP 409 Conflict`.
+- **Rollback on Enqueue Error:** If Redis `enqueue()` fails immediately after DB insert, the newly created un-queued `Job` row is rolled back so a subsequent retry with the same `Idempotency-Key` succeeds cleanly.
+
+---
+
+## 9. Crash Recovery Strategy & Delivery Guarantees
+
+Implemented in [backend/app/worker/recovery.py](file:///C:/Users/mbram/OneDrive/Desktop/QueueLab/backend/app/worker/recovery.py):
+
+1. **Detection:** On worker startup and every `RECOVERY_INTERVAL_SEC` (`15s`), a worker acquires `queuelab:jobs:processing:recovery_lock` and inspects `queuelab:jobs:processing` plus any PostgreSQL `PROCESSING` rows older than `PROCESSING_STALE_TIMEOUT_SEC` (`30s`).
+2. **Terminal Safety:** Jobs already `COMPLETED` or `FAILED` in PostgreSQL are **never** re-enqueued; their stale Redis entry is cleanly acknowledged (`LREM`).
+3. **Active Safety:** Live jobs whose `last_heartbeat_at` / `processing_started_at` is newer than `stale_timeout_sec` are left untouched.
+4. **Atomic Recovery:** Eligible stale jobs use `UPDATE jobs SET status='PENDING' ... WHERE id=:id AND status='PROCESSING'`, log `ORPHAN_RECOVERED` in `job_execution_logs`, and move back to `pending` (or `FAILED` + `dlq` if `attempt_count > max_retries`).
+
+> **Delivery Semantics:** QueueLab provides **at-least-once delivery** with submission idempotency and optimistic duplicate-recovery prevention. It does **not** guarantee strict exactly-once execution: if a worker crashes *after* executing an external side effect (such as sending an email) but *before* committing `COMPLETED` to PostgreSQL, recovery will re-execute that handler. Downstream handlers should therefore be idempotent where possible.
+
+---
+
+## 10. Database Schema
+
+Managed via Alembic migrations in [backend/alembic/versions/](backend/alembic/versions/):
+
+- **`jobs`:** `id` (UUID PK), `task_type`, `payload` (JSON), `payload_hash`, `idempotency_key` (unique), `status`, `attempt_count`, `max_retries`, `retry_delay_seconds`, `next_retry_at`, `result`, `error_message`, `worker_id`, `created_at`, `updated_at`, `started_at`, `processing_started_at`, `last_heartbeat_at`, `completed_at`.
+- **`job_execution_logs`:** `id` (PK), `job_id` (FK -> `jobs.id` `ON DELETE CASCADE`), `attempt_number`, `worker_id`, `outcome` (`COMPLETED` | `RETRY_SCHEDULED` | `ORPHAN_RECOVERED` | `FAILED`), `duration_ms`, `error_message`, `created_at`.
+
+---
+
+## 11. API Endpoints
 
 | Method | Endpoint | Description |
 | --- | --- | --- |
-| `GET` | `/health` | Liveness probe returning service status |
-| `GET` | `/ready` | Readiness probe checking PostgreSQL (`SELECT 1`), Redis (`PING`), and queue depths |
-| `POST` | `/api/v1/jobs` | Submit a background job (supports `Idempotency-Key` header) |
+| `GET` | `/health` | Liveness check returning service metadata |
+| `GET` | `/ready` | Readiness check verifying PostgreSQL (`SELECT 1`), Redis (`PING`), and queue depths |
+| `POST` | `/api/v1/jobs` | Enqueue job (`201` created, `200` deduplicated, `409` idempotency conflict, `422` invalid input) |
 | `GET` | `/api/v1/jobs` | List jobs with optional `?status=` and `?task_type=` filters |
-| `GET` | `/api/v1/jobs/stats` | Aggregate counts (`total`, `pending`, `processing`, `completed`, `failed`) + Redis depths |
+| `GET` | `/api/v1/jobs/stats` | Aggregate job status counts and Redis queue depths |
 | `GET` | `/api/v1/jobs/{job_id}` | Fetch job metadata, result/error, and attempt audit logs |
-| `POST` | `/api/v1/jobs/{job_id}/retry` | Manually re-queue a `FAILED` job |
-
-### Example Requests
-
-```bash
-# Submit job with idempotency key
-curl -X POST http://127.0.0.1:8100/api/v1/jobs \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: digest-2026-001" \
-  -d '{
-    "task_type": "email_digest",
-    "payload": {"recipient": "eng@example.com", "items": ["build_ok"]},
-    "max_retries": 3,
-    "retry_delay_seconds": 2
-  }'
-
-# Check readiness
-curl http://127.0.0.1:8100/ready
-
-# Inspect job & attempt logs
-curl http://127.0.0.1:8100/api/v1/jobs/<job_id>
-```
+| `POST` | `/api/v1/jobs/{job_id}/retry` | Manually re-queue a `FAILED` job (`409` if not `FAILED`) |
 
 Allowed built-in `task_type` values: `email_digest`, `report_export`, `webhook_dispatch`, `data_transform`, `flaky_task`.
 
 ---
 
-## Local & Docker Deployment Instructions
+## 12. Technology Stack
 
-### Option A: Full Multi-Container Stack (Recommended)
+- **Backend:** Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2.0, Alembic, Psycopg 3
+- **Queue & Persistence:** Redis 7 (`redis-py`), PostgreSQL 16
+- **Frontend:** React 18, TypeScript, Vite, Tailwind CSS, Lucide Icons
+- **Testing & Quality:** Pytest, `fakeredis`, Ruff, Vitest, Testing Library, ESLint
+- **Infrastructure:** Docker, Docker Compose, Nginx, GitHub Actions
+
+---
+
+## 13. Dashboard Preview
+
+![QueueLab Live Dashboard](docs/screenshots/queuelab-dashboard.png)
+
+---
+
+## 14. Local Setup Instructions
+
+```bash
+cp .env.example .env
+python -m venv .venv
+# Windows CMD: .venv\Scripts\activate.bat
+# Linux/macOS: source .venv/bin/activate
+pip install -r backend/requirements.txt
+
+cd frontend && npm install && cd ..
+```
+
+Start PostgreSQL and Redis (or `docker compose up -d postgres redis`), then run:
+
+```bash
+cd backend
+alembic upgrade head
+uvicorn app.main:app --host 127.0.0.1 --port 8100
+
+# Separate terminal — Independent Worker:
+python -m app.worker.runner
+
+# Separate terminal — Frontend Dev Server:
+cd ../frontend && npm run dev
+```
+
+---
+
+## 15. Docker Deployment Instructions
 
 ```bash
 cp .env.example .env
@@ -142,72 +199,55 @@ docker compose up --build -d
 docker compose ps
 ```
 
-Services exposed on host:
-- **Dashboard:** `http://127.0.0.1:3100`
-- **API & Swagger Docs:** `http://127.0.0.1:8100/docs`
+Exposed host endpoints:
+- **React Dashboard:** `http://127.0.0.1:3100`
+- **FastAPI OpenAPI Docs:** `http://127.0.0.1:8100/docs`
 - **PostgreSQL:** `127.0.0.1:5439`
 - **Redis:** `127.0.0.1:6389`
 
-### Option B: Local Python + Vite Development (Windows CMD)
+---
 
-```cmd
-python -m venv .venv
-.venv\Scripts\activate.bat
-pip install -r backend\requirements.txt
+## 16. Environment Variables
 
-set DATABASE_URL=postgresql+psycopg://queuelab:queuelab_dev_pass@localhost:5439/queuelab
-set REDIS_URL=redis://localhost:6389/0
-set PYTHONPATH=backend
+See [.env.example](.env.example):
 
-cd backend
-alembic upgrade head
-uvicorn app.main:app --host 127.0.0.1 --port 8100
-
-REM Separate terminal for independent worker:
-python -m app.worker.runner
-
-REM Separate terminal for React dashboard:
-cd ..\frontend
-npm install
-npm run dev
-```
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgresql+psycopg://queuelab:queuelab_dev_pass@localhost:5439/queuelab` | SQLAlchemy DB connection string |
+| `REDIS_URL` | `redis://localhost:6389/0` | Redis broker connection URL |
+| `DEFAULT_MAX_RETRIES` | `3` | Default retry budget when omitted |
+| `RETRY_BASE_DELAY_SEC` | `2` | Base delay (seconds) for exponential backoff |
+| `PROCESSING_STALE_TIMEOUT_SEC` | `30` | Age threshold before `PROCESSING` jobs are flagged orphaned |
+| `RECOVERY_INTERVAL_SEC` | `15` | Interval between periodic orphan recovery scans |
+| `QUEUELAB_API_KEY` | *(empty)* | Optional `X-API-Key` secret for submission and retry endpoints |
 
 ---
 
-## Testing & Verification Results
-
-### Run Automated Suites
+## 17. Test Commands & Actual Results
 
 ```bash
-# Backend unit, API integration, and retry/shutdown tests
 pytest backend/tests -v
-
-# Python linter
 ruff check backend/app backend/tests backend/alembic
-
-# Frontend unit tests, ESLint, and production build
-cd frontend
-npm test
-npm run lint
-npm run build
+cd frontend && npm test && npm run lint && npm run build
+docker compose config -q
 ```
 
-### Verified Measurements (Actually Executed)
-
-- **Backend Pytest (Windows `.venv` with `fakeredis` + SQLite, and Linux `queuelab-api` Docker container):** `9 passed` covering Redis queue `LPUSH`/`BRPOPLPUSH`/retry ZSET promotion, idempotency deduplication and `409 Conflict` mismatch detection, schema rejection (`422`), `404` lookup, `flaky_task` 3-attempt exponential retry recovery, `max_retries` exhaustion to DLQ + manual retry, and graceful worker shutdown requeueing.
+Verified measurements:
+- **Backend Pytest:** `15 passed` (both locally with SQLite + `fakeredis` and inside the Linux `queuelab-api` Docker container) covering API integration, Redis queue operations, idempotency, retries/DLQ, graceful shutdown, payload limits, sanitized 503 responses, and orphaned job recovery.
 - **Python Ruff:** `All checks passed` (`0` errors).
-- **Frontend Vitest / ESLint / Vite Build:** `1 passed` (`App.test.tsx`), `0` ESLint warnings/errors, `tsc -b && vite build` succeeded.
-- **Docker Compose Live E2E (`postgres:16-alpine`, `redis:7-alpine`, `api`, `worker`, `frontend`):**
-  - All 5 containers started and passed Docker health checks.
-  - `GET /ready` returned `200 OK` (`database_ready: true`, `redis_ready: true`).
-  - Live `flaky_task` (`fail_attempts=2`, `max_retries=3`) executed `RETRY_SCHEDULED -> RETRY_SCHEDULED -> COMPLETED` across 3 attempts via Redis ZSET delay and persisted all 3 `JobExecutionLog` entries to PostgreSQL.
-  - Live `webhook_dispatch` (`force_fail=true`, `max_retries=1`) exhausted retries to `FAILED` and routed to `queuelab:jobs:dlq` (`dead_letter: 1`).
-  - `docker compose stop worker` logged `Graceful shutdown requested` (`signal_15`) followed by `Worker stopped cleanly`.
+- **Frontend Vitest / ESLint / Vite Build:** `1 passed` (`App.test.tsx`), `0` ESLint errors/warnings, `tsc -b && vite build` passed.
+- **Docker Compose Live Stack:** All 5 containers (`postgres`, `redis`, `api`, `worker`, `frontend`) passed health checks; Alembic `0001` + `0002` migrations applied cleanly; live `flaky_task` retry recovery, DLQ routing, and `SIGTERM` graceful worker shutdown verified against real PostgreSQL 16 and Redis 7.
 
 ---
 
-## Limitations & Future Improvements
+## 18. Known Limitations & Future Improvements
 
-- **Single-Worker Recovery Sweep:** While in-flight jobs stay on `queuelab:jobs:processing` during execution, an automatic startup orphan-reaper for jobs left in `PROCESSING` after a hard `SIGKILL` crash is not yet implemented.
-- **Prototype Scale:** Designed and verified on a single-host Docker Compose setup; production scaling would add worker concurrency pools, Prometheus metrics (`/metrics`), and connection-pool tuning (e.g., PgBouncer).
-- **Auth Scope:** Optional `X-API-Key` header protection (`QUEUELAB_API_KEY`) is provided for submission/retry routes rather than full multi-tenant RBAC/OAuth2.
+- **At-Least-Once Execution:** External side effects in non-idempotent handlers can repeat if a worker crashes after handler execution but before DB commit.
+- **Single-Host Prototype:** Verified on single-node Docker Compose without horizontal worker autoscaling or connection pooling (e.g., PgBouncer).
+- **Future Improvements:** Add Prometheus `/metrics` endpoint, periodic active-job heartbeat extension for long-running tasks (`> 30s`), and multi-worker load benchmarking.
+
+---
+
+## License & Contributing
+
+Released under the [MIT License](LICENSE). Contributions welcome via [CONTRIBUTING.md](CONTRIBUTING.md); see [SECURITY.md](SECURITY.md) for security controls.

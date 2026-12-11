@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   CheckCircle2,
@@ -34,6 +34,8 @@ export function App() {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [selectedJob, setSelectedJob] = useState<JobRecord | null>(null);
+  const selectedJobIdRef = useRef<string | null>(null);
+  selectedJobIdRef.current = selectedJob?.id ?? null;
 
   const [taskType, setTaskType] = useState("email_digest");
   const [payloadText, setPayloadText] = useState(TASK_DEFAULTS.email_digest);
@@ -55,15 +57,15 @@ export function App() {
       setStats(s);
       setReadiness(r);
       setJobs(list.items);
-      if (selectedJob) {
-        const updated = list.items.find((item) => item.id === selectedJob.id);
+      if (selectedJobIdRef.current) {
+        const updated = list.items.find((item) => item.id === selectedJobIdRef.current);
         if (updated) setSelectedJob(updated);
       }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load QueueLab telemetry.");
     }
-  }, [statusFilter, selectedJob]);
+  }, [statusFilter]);
 
   useEffect(() => {
     void refresh();

@@ -19,7 +19,8 @@ logger = configure_logging("queuelab.api")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    Base.metadata.create_all(bind=engine)
+    if get_settings().database_url.startswith("sqlite"):
+        Base.metadata.create_all(bind=engine)
     logger.info("QueueLab API started")
     yield
     logger.info("QueueLab API shutting down")

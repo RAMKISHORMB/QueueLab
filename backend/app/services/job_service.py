@@ -103,7 +103,13 @@ def submit_job(
         raise
 
     db.refresh(job)
-    queue.enqueue(job.id)
+    try:
+        queue.enqueue(job.id)
+    except Exception:
+        logger.exception("Redis enqueue failed; rolling back unqueued job", extra={"job_id": job.id})
+        db.delete(job)
+        db.commit()
+        raise
     logger.info(
         "Job enqueued",
         extra={"job_id": job.id, "task_type": job.task_type, "status": job.status, "idempotency_key": idem_key},
@@ -157,7 +163,13 @@ def retry_failed_job(db: Session, queue: RedisJobQueue, job_id: str) -> Job:
     job.completed_at = None
     db.commit()
     db.refresh(job)
-    queue.enqueue(job.id)
+    try:
+        queue.enqueue(job.id)
+    except Exception:
+        logger.exception("Redis enqueue failed during manual retry; reverting job to FAILED", extra={"job_id": job.id})
+        job.status = JobStatus.FAILED.value
+        db.commit()
+        raise
     logger.info("Failed job manually re-queued", extra={"job_id": job.id, "status": job.status})
     return job
 

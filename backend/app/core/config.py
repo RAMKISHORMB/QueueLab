@@ -26,6 +26,10 @@ class Settings:
         "REDIS_PROCESSING_QUEUE_NAME",
         "queuelab:jobs:processing",
     )
+    redis_processing_meta_name: str = os.getenv(
+        "REDIS_PROCESSING_META_NAME",
+        "queuelab:jobs:processing_meta",
+    )
     redis_retry_zset_name: str = os.getenv("REDIS_RETRY_ZSET_NAME", "queuelab:jobs:retry")
     redis_dlq_name: str = os.getenv("REDIS_DLQ_NAME", "queuelab:jobs:dlq")
 
@@ -34,6 +38,8 @@ class Settings:
     worker_poll_timeout_sec: int = int(os.getenv("WORKER_POLL_TIMEOUT_SEC", "2"))
     worker_shutdown_grace_sec: int = int(os.getenv("WORKER_SHUTDOWN_GRACE_SEC", "10"))
     worker_id: str = os.getenv("WORKER_CONCURRENCY_ID", "worker-01")
+    processing_stale_timeout_sec: int = int(os.getenv("PROCESSING_STALE_TIMEOUT_SEC", "30"))
+    recovery_interval_sec: int = int(os.getenv("RECOVERY_INTERVAL_SEC", "15"))
 
     api_key: str = os.getenv("QUEUELAB_API_KEY", "")
     cors_origins: List[str] = field(

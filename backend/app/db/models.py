@@ -59,17 +59,19 @@ class Job(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    processing_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_heartbeat_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     execution_logs: Mapped[List["JobExecutionLog"]] = relationship(
         back_populates="job",
         cascade="all, delete-orphan",
-        order_by="JobExecutionLog.attempt_number.asc()",
+        order_by="JobExecutionLog.id.asc()",
     )
 
 
 class JobExecutionLog(Base):
-    """Per-attempt execution audit trail for retries and failure diagnostics."""
+    """Per-attempt execution audit trail for retries, crash recovery, and failures."""
 
     __tablename__ = "job_execution_logs"
 
@@ -77,7 +79,7 @@ class JobExecutionLog(Base):
     job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True, nullable=False)
     attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
     worker_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    outcome: Mapped[str] = mapped_column(String(24), nullable=False)  # COMPLETED | RETRY_SCHEDULED | FAILED
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)  # COMPLETED | RETRY_SCHEDULED | ORPHAN_RECOVERED | FAILED
     duration_ms: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

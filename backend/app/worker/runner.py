@@ -1,4 +1,4 @@
-"""Independent QueueLab worker process with exponential retry scheduling and graceful shutdown."""
+"""Independent QueueLab worker process with retries, crash recovery, and graceful shutdown."""
 
 from __future__ import annotations
 
@@ -18,12 +18,13 @@ from app.db.models import Base, Job, JobExecutionLog, JobStatus, utcnow
 from app.db.session import SessionLocal, engine
 from app.queue.redis_queue import RedisJobQueue
 from app.services.handlers import execute_task_handler
+from app.worker.recovery import OrphanRecoveryService
 
 logger = configure_logging("queuelab.worker")
 
 
 class JobWorker:
-    """Consumes queued jobs from Redis, runs handlers, persists state, and schedules retries."""
+    """Consumes queued jobs from Redis, runs handlers, persists state, and recovers orphans."""
 
     def __init__(
         self,
@@ -31,6 +32,8 @@ class JobWorker:
         queue: RedisJobQueue,
         worker_id: Optional[str] = None,
         poll_timeout_sec: int = 2,
+        stale_timeout_sec: Optional[int] = None,
+        recovery_interval_sec: Optional[int] = None,
         handler_fn: Callable[[str, dict, int], dict] = execute_task_handler,
     ) -> None:
         settings = get_settings()
@@ -38,9 +41,21 @@ class JobWorker:
         self.queue = queue
         self.worker_id = worker_id or f"{settings.worker_id}-{socket.gethostname()}-{os.getpid()}"
         self.poll_timeout_sec = poll_timeout_sec
+        self.recovery_interval_sec = (
+            recovery_interval_sec if recovery_interval_sec is not None else settings.recovery_interval_sec
+        )
         self.handler_fn = handler_fn
         self.shutdown_event = threading.Event()
         self.active_job_id: Optional[str] = None
+        self._last_recovery_monotonic = 0.0
+        self.recovery = OrphanRecoveryService(
+            session_factory=session_factory,
+            queue=queue,
+            stale_timeout_sec=(
+                stale_timeout_sec if stale_timeout_sec is not None else settings.processing_stale_timeout_sec
+            ),
+            worker_id=self.worker_id,
+        )
 
     def request_shutdown(self, signum: Optional[int] = None, _frame: object = None) -> None:
         logger.info(
@@ -52,6 +67,8 @@ class JobWorker:
     def process_job(self, job_id: str) -> str:
         """Process a single claimed job ID and return its resulting status."""
         self.active_job_id = job_id
+        now = utcnow()
+        self.queue.mark_processing_meta(job_id, self.worker_id, timestamp=now.timestamp())
         db = self.session_factory()
         try:
             job = db.get(Job, job_id)
@@ -60,10 +77,20 @@ class JobWorker:
                 self.queue.ack(job_id)
                 return "MISSING"
 
+            if job.status in (JobStatus.COMPLETED.value, JobStatus.FAILED.value):
+                logger.info(
+                    "Skipping already terminal job in queue",
+                    extra={"job_id": job_id, "status": job.status},
+                )
+                self.queue.ack(job_id)
+                return job.status
+
             job.status = JobStatus.PROCESSING.value
             job.attempt_count += 1
             job.worker_id = self.worker_id
-            job.started_at = job.started_at or utcnow()
+            job.started_at = job.started_at or now
+            job.processing_started_at = now
+            job.last_heartbeat_at = now
             job.next_retry_at = None
             db.commit()
 
@@ -87,6 +114,8 @@ class JobWorker:
                 job.status = JobStatus.COMPLETED.value
                 job.result = result
                 job.error_message = None
+                job.processing_started_at = None
+                job.last_heartbeat_at = None
                 job.completed_at = utcnow()
                 db.add(
                     JobExecutionLog(
@@ -119,6 +148,8 @@ class JobWorker:
                     retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay_sec)
                     job.status = JobStatus.PENDING.value
                     job.error_message = err_text
+                    job.processing_started_at = None
+                    job.last_heartbeat_at = None
                     job.next_retry_at = retry_at
                     db.add(
                         JobExecutionLog(
@@ -145,6 +176,8 @@ class JobWorker:
 
                 job.status = JobStatus.FAILED.value
                 job.error_message = err_text
+                job.processing_started_at = None
+                job.last_heartbeat_at = None
                 job.next_retry_at = None
                 job.completed_at = utcnow()
                 db.add(
@@ -173,6 +206,12 @@ class JobWorker:
             self.active_job_id = None
             db.close()
 
+    def maybe_recover_orphans(self, force: bool = False) -> None:
+        now_mono = time.monotonic()
+        if force or (now_mono - self._last_recovery_monotonic >= self.recovery_interval_sec):
+            self._last_recovery_monotonic = now_mono
+            self.recovery.recover_stale_jobs()
+
     def run_once(self) -> Optional[str]:
         """Promote any due retries, claim at most one job, and process it."""
         self.queue.promote_due_retries()
@@ -186,8 +225,10 @@ class JobWorker:
 
     def run_forever(self) -> None:
         logger.info("Worker loop started", extra={"worker_id": self.worker_id})
+        self.maybe_recover_orphans(force=True)
         while not self.shutdown_event.is_set():
             try:
+                self.maybe_recover_orphans()
                 self.run_once()
             except Exception as exc:
                 logger.exception("Worker iteration error: %s", exc, extra={"worker_id": self.worker_id})
@@ -196,8 +237,9 @@ class JobWorker:
 
 
 def main() -> None:
-    Base.metadata.create_all(bind=engine)
     settings = get_settings()
+    if settings.database_url.startswith("sqlite"):
+        Base.metadata.create_all(bind=engine)
     queue = RedisJobQueue()
     worker = JobWorker(
         session_factory=SessionLocal,

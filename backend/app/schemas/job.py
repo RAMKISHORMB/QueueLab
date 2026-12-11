@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+MAX_PAYLOAD_BYTES = 65536
 ALLOWED_TASK_TYPES = {
     "email_digest",
     "report_export",
@@ -32,6 +34,14 @@ class JobSubmitRequest(BaseModel):
                 f"Unsupported task_type '{value}'. Allowed: {sorted(ALLOWED_TASK_TYPES)}"
             )
         return normalized
+
+    @field_validator("payload")
+    @classmethod
+    def validate_payload_size(cls, value: Dict[str, Any]) -> Dict[str, Any]:
+        encoded = json.dumps(value, separators=(",", ":"), default=str).encode("utf-8")
+        if len(encoded) > MAX_PAYLOAD_BYTES:
+            raise ValueError(f"Payload exceeds maximum allowed size of {MAX_PAYLOAD_BYTES} bytes.")
+        return value
 
 
 class JobExecutionLogOut(BaseModel):
@@ -64,6 +74,8 @@ class JobOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     started_at: Optional[datetime]
+    processing_started_at: Optional[datetime] = None
+    last_heartbeat_at: Optional[datetime] = None
     completed_at: Optional[datetime]
     execution_logs: List[JobExecutionLogOut] = Field(default_factory=list)
 

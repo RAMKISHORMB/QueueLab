@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
 from datetime import datetime, timezone
 from typing import Optional
@@ -34,6 +35,7 @@ from app.services.job_service import (
 )
 
 router = APIRouter()
+logger = logging.getLogger("queuelab.api.routes")
 
 _queue_singleton: Optional[RedisJobQueue] = None
 
@@ -123,9 +125,10 @@ def create_job(
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except Exception as exc:
+        logger.exception("Failed to enqueue job: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Failed to enqueue job: {exc}",
+            detail="Job queue or database temporarily unavailable.",
         ) from exc
 
 

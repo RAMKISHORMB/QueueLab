@@ -1,9 +1,9 @@
-"""Redis-backed reliable job queue with processing list, retry ZSET, and dead-letter queue."""
+"""Redis-backed reliable job queue with in-flight metadata, retry ZSET, and dead-letter queue."""
 
 from __future__ import annotations
 
 import time
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 import redis
 
@@ -18,6 +18,7 @@ class RedisJobQueue:
         client: Optional[redis.Redis] = None,
         pending_key: Optional[str] = None,
         processing_key: Optional[str] = None,
+        processing_meta_key: Optional[str] = None,
         retry_key: Optional[str] = None,
         dlq_key: Optional[str] = None,
     ) -> None:
@@ -30,8 +31,10 @@ class RedisJobQueue:
         )
         self.pending_key = pending_key or settings.redis_queue_name
         self.processing_key = processing_key or settings.redis_processing_queue_name
+        self.processing_meta_key = processing_meta_key or settings.redis_processing_meta_name
         self.retry_key = retry_key or settings.redis_retry_zset_name
         self.dlq_key = dlq_key or settings.redis_dlq_name
+        self.recovery_lock_key = f"{self.processing_key}:recovery_lock"
 
     def ping(self) -> bool:
         try:
@@ -49,14 +52,59 @@ class RedisJobQueue:
             return job_id.decode("utf-8")
         return job_id
 
-    def ack(self, job_id: str) -> int:
-        """Remove job_id from in-flight processing list after DB persistence."""
-        return int(self.client.lrem(self.processing_key, 0, job_id))
+    def mark_processing_meta(self, job_id: str, worker_id: str, timestamp: Optional[float] = None) -> None:
+        """Record worker ownership and claim timestamp in Redis for orphan detection."""
+        ts = timestamp if timestamp is not None else time.time()
+        self.client.hset(self.processing_meta_key, job_id, f"{worker_id}|{ts:.6f}")
 
-    def requeue_from_processing(self, job_id: str) -> None:
-        """Return an unfinished job from processing back to pending during graceful shutdown."""
+    def get_processing_meta(self, job_id: str) -> Optional[Tuple[str, float]]:
+        raw = self.client.hget(self.processing_meta_key, job_id)
+        if not raw:
+            return None
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        if "|" not in text:
+            return None
+        worker_id, ts_str = text.rsplit("|", 1)
+        try:
+            return worker_id, float(ts_str)
+        except ValueError:
+            return None
+
+    def list_processing_jobs(self) -> List[str]:
+        items = self.client.lrange(self.processing_key, 0, -1)
+        return [i.decode("utf-8") if isinstance(i, bytes) else str(i) for i in items]
+
+    def is_pending_or_retry_scheduled(self, job_id: str) -> bool:
+        pending_items = [
+            i.decode("utf-8") if isinstance(i, bytes) else str(i)
+            for i in self.client.lrange(self.pending_key, 0, -1)
+        ]
+        if job_id in pending_items:
+            return True
+        return self.client.zscore(self.retry_key, job_id) is not None
+
+    def acquire_recovery_lock(self, worker_id: str, ttl_sec: int = 10) -> bool:
+        return bool(self.client.set(self.recovery_lock_key, worker_id, nx=True, ex=ttl_sec))
+
+    def release_recovery_lock(self, worker_id: str) -> None:
+        current = self.client.get(self.recovery_lock_key)
+        val = current.decode("utf-8") if isinstance(current, bytes) else current
+        if val == worker_id:
+            self.client.delete(self.recovery_lock_key)
+
+    def ack(self, job_id: str) -> int:
+        """Remove job_id from in-flight processing list and metadata hash."""
         pipe = self.client.pipeline()
         pipe.lrem(self.processing_key, 0, job_id)
+        pipe.hdel(self.processing_meta_key, job_id)
+        results = pipe.execute()
+        return int(results[0])
+
+    def requeue_from_processing(self, job_id: str) -> None:
+        """Return an unfinished or recovered job from processing back to pending."""
+        pipe = self.client.pipeline()
+        pipe.lrem(self.processing_key, 0, job_id)
+        pipe.hdel(self.processing_meta_key, job_id)
         pipe.rpush(self.pending_key, job_id)
         pipe.execute()
 
@@ -64,6 +112,7 @@ class RedisJobQueue:
         """Remove from processing and schedule delayed retry in Redis sorted set."""
         pipe = self.client.pipeline()
         pipe.lrem(self.processing_key, 0, job_id)
+        pipe.hdel(self.processing_meta_key, job_id)
         pipe.zadd(self.retry_key, {job_id: run_at_epoch})
         pipe.execute()
 
@@ -84,6 +133,7 @@ class RedisJobQueue:
         """Move permanently failed job from processing list to Dead-Letter Queue."""
         pipe = self.client.pipeline()
         pipe.lrem(self.processing_key, 0, job_id)
+        pipe.hdel(self.processing_meta_key, job_id)
         pipe.lpush(self.dlq_key, job_id)
         pipe.execute()
 
