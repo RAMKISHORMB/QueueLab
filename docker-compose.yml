@@ -1,0 +1,100 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: queuelab-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-queuelab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-queuelab_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-queuelab}
+    ports:
+      - "5439:5432"
+    volumes:
+      - queuelab_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-queuelab} -d ${POSTGRES_DB:-queuelab}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: queuelab-redis
+    ports:
+      - "6389:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - queuelab_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: queuelab-api
+    environment:
+      QUEUELAB_ENV: production
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-queuelab}:${POSTGRES_PASSWORD:-queuelab_dev_pass}@postgres:5432/${POSTGRES_DB:-queuelab}
+      REDIS_URL: redis://redis:6379/0
+      CORS_ORIGINS: http://localhost:3100,http://127.0.0.1:3100,http://localhost:5175
+    ports:
+      - "8100:8100"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8100"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: queuelab-worker
+    environment:
+      QUEUELAB_ENV: production
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-queuelab}:${POSTGRES_PASSWORD:-queuelab_dev_pass}@postgres:5432/${POSTGRES_DB:-queuelab}
+      REDIS_URL: redis://redis:6379/0
+      WORKER_CONCURRENCY_ID: worker-docker-01
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    command: python -m app.worker.runner
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import redis, os; r=redis.Redis.from_url(os.environ['REDIS_URL']); assert r.ping()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: queuelab-frontend
+    ports:
+      - "3100:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ > /dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  queuelab_pg_data:
+  queuelab_redis_data:
